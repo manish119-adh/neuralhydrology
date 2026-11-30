@@ -1,9 +1,10 @@
 from pathlib import Path
 
 from neuralhydrology.evaluation.tester import BaseTester, RegressionTester, UncertaintyTester
+from neuralhydrology.evaluation.randomsampletester import RegressionTesterRS, UncertaintyTesterRS
 from neuralhydrology.utils.config import Config
 
-
+# DONE: Replaced the RandomSample version of Regression and UncertainityTester
 def get_tester(cfg: Config, run_dir: Path, period: str, init_model: bool) -> BaseTester:
     """Get specific tester class objects depending on the model (head) type.
     
@@ -25,10 +26,10 @@ def get_tester(cfg: Config, run_dir: Path, period: str, init_model: bool) -> Bas
         {'gmm', 'cmal', 'umal'} or if the evaluation is run in MC-Dropout mode.
     """
     if cfg.mc_dropout or cfg.head.lower() in ["gmm", "cmal", "umal"]:
-        Tester = UncertaintyTester
+        Tester = UncertaintyTesterRS
     # MC-LSTM is a special case, where the head returns an empty string but the model is trained as regression model.
     elif cfg.head.lower() in ["regression", ""]:
-        Tester = RegressionTester
+        Tester = RegressionTesterRS
     else:
         NotImplementedError(f"No evaluation method implemented for {cfg.head} head")
 

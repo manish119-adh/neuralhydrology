@@ -1,3 +1,4 @@
+from neuralhydrology import utils
 from neuralhydrology.datasetzoo.camelsus import CamelsUS
 import glob
 import pandas as pd
@@ -15,6 +16,9 @@ from tqdm import tqdm
 from typing import List, Dict, Union
 import sys
 from functools import cache
+import time
+import calendar
+import pickle
 
 from torch.nn.functional import pad as torch_pad
 
@@ -39,6 +43,8 @@ class CamelsUSBurn(CamelsUS):
                                        id_to_int=id_to_int,
                                        scaler=scaler)
         self.index_calls = 0 # count number of times __getitem__ is called
+        self.autoregressive = cfg.as_dict().get("ar_inputs", False)
+        self.ar_additional_features = cfg.as_dict().get("ar_additional_features", [])
 
 
     def _get_burn_data_dates(self):
@@ -147,7 +153,9 @@ class CamelsUSBurn(CamelsUS):
         # Load or create xarray dataset overridden from basedataset
         # We will also merge burn dataset into the original dataset and save it 
         # if applicable
-        
+        # Base dataset masks out all target variables before the first prediction start data
+        # We will retain them and let the models decide what to do with them      
+           
         if (self.cfg.train_data_file is not None) and (self.is_train):
             with self.cfg.train_data_file.open("rb") as fp:
                 d = pickle.load(fp)
@@ -156,6 +164,20 @@ class CamelsUSBurn(CamelsUS):
             # Merge the forcing dataset from basedataset
             logger.info("Loading burn timeseries data")
             forcing_dataset = super(CamelsUSBurn, self)._load_or_create_xarray_dataset()
+            data_list = []
+            for basin in tqdm(self.basins, disable=self._disable_pbar, file=sys.stdout):
+                df = self._load_basin_data(basin)
+                df = df[self.cfg.target_variables]
+                xrr = xr.Dataset.from_dataframe(df.astype(np.float32))
+                xrr = xrr.assign_coords({'basin': basin})
+                df = df.sort_index(axis=0, ascending=True) 
+                data_list.append(xrr)
+            xrr_full = xr.concat(data_list, dim="basin")
+            for var in self.cfg.target_variables:
+                forcing_dataset[var] = xrr_full[var].reindex(basin=forcing_dataset[var].coords["basin"], date=forcing_dataset[var].coords["date"])
+                # Use order 4 polynomial interpolation to fill missing values. Only three values are missing
+                # in total with 2 consecutive at most
+                forcing_dataset[var] = forcing_dataset[var].interpolate_na(dim="date", method="quadratic", limit=10)
             logger.info("Finished loading flow and forcings time series data. Preparing to load burn timeseries data")
             burn_dataset = self._create_monthly_xarray_burn_data()
             logger.info("Finished loading burn time series data")
@@ -167,6 +189,12 @@ class CamelsUSBurn(CamelsUS):
 
 
     def _create_lookup_table(self,  xrds: xr.Dataset):
+        def compute_n_days_month(month_year):
+            month_year = get_month_year(month_year)
+            "Given year and month give number of days"
+            _, num_days = calendar.monthrange(month_year.year, month_year.month)
+            return num_days
+        compute_n_days_vec = np.vectorize(compute_n_days_month)
         # It calls _create_lookup_table from the base using only the original dataset (burn data removed)
         # because passing the combined dataset as unchanged caused an error
         xrds_without_burn = xrds[[name for name in xrds.data_vars if name not in CamelsUSBurn.burn_properties]]
@@ -176,6 +204,7 @@ class CamelsUSBurn(CamelsUS):
         # Calculate indices corresponding to lookup table for burn datasets
         burn_lookup_table = []
         self._xburn = {}
+        self._number_of_days_in_month = {} # Get the number of days in each month
         self._xburn_dates = {}
         xburn_date_index = {}
         ind1d = self.frequencies.index("1D") # index of 1D frequency in the self.frequecies
@@ -189,6 +218,7 @@ class CamelsUSBurn(CamelsUS):
                     }]) for feature in CamelsUSBurn.burn_properties
                 }
             self._xburn_dates[basin] = filtered_data["frac_low"].coords["month_year"]
+            self._number_of_days_in_month[basin] = compute_n_days_vec(self._xburn_dates[basin].to_numpy())
             self._xburn[basin] = {feature: torch.from_numpy(filtered_data[feature].to_numpy().astype(np.float32)) for feature in CamelsUSBurn.burn_properties}
             # self._xburn_dates[basin] = xrds["frac_low"].coords["month_year"]
             # for the self._xburn_dates build a reverse index lookup table used to infer burn month index
@@ -202,7 +232,6 @@ class CamelsUSBurn(CamelsUS):
             # Use the date associated with the day to infer the last index for burn
             # properties in the same sample
         logger.info("Adding indexes for burn data corresponding to the end days in forcing date for each sample")
-        
         for i in tqdm(range(self.num_samples), file=sys.stdout, disable=self._disable_pbar):
             (basin, frequencies) = self.lookup_table[i]
             sampleind1d = frequencies[ind1d] # index of sample at  1 day frequency
@@ -238,15 +267,19 @@ class CamelsUSBurn(CamelsUS):
         return aggregates
 
 
-    @cache
+    #@cache
     def __getitem__(self, index):
+        start = time.time_ns()
         item = super(CamelsUSBurn, self).__getitem__(index)
+        forcings = time.time_ns()
         # Add burn item to the dictionary
         burn_end_index = self._burn_lookup_table[index]
         basin, indices = self.lookup_table[index]
         burn_start_index = burn_end_index + 1 - self._burn_sequence_length
+        stacking_time = time.time_ns()   
         xburn_tensors = torch.stack([self._xburn[basin][feature][burn_start_index:burn_end_index+1] for feature in CamelsUSBurn.burn_properties], dim=-1)
         item["xburn"] = xburn_tensors
+        item["x_r_1D"]  = item["y"][:, :]
         item["end_month"] = torch.tensor(int(self._xburn_dates[basin][burn_end_index])%12)
         # calculate the number of days in each month
         if "x_d_1D" not in item:
@@ -257,20 +290,27 @@ class CamelsUSBurn(CamelsUS):
         seq_len = seq_len[k].shape[0]
         daily_end_index = indices[self.frequencies.index("1D")]
         assert item["end_month"] + 1 == get_month_year(self._dates[basin]["1D"][daily_end_index]).month
+        after_calc_month = time.time_ns()
+        # Calculate number of days in every month of the sample using another method
+        month_days = torch.zeros(size=(self._burn_sequence_length,), dtype=torch.int64)
+        last_year_month = get_month_year(self._dates[basin]["1D"][daily_end_index])
+        last_day_of_month = (self._dates[basin]["1D"][daily_end_index].astype('datetime64[D]') - self._dates[basin]["1D"][daily_end_index].astype('datetime64[M]')).astype(int) + 1
+        first_day_date = self._dates[basin]["1D"][daily_end_index + 1 - seq_len]
+        first_year_month = get_month_year(first_day_date)
+        first_day_of_month = (first_day_date.astype('datetime64[D]') - first_day_date.astype('datetime64[M]')).astype(int) + 1
+        first_month_burn_index = burn_end_index - (last_year_month - first_year_month)
+        if first_month_burn_index == burn_end_index:
+            month_days[-1] = last_day_of_month - first_day_of_month + 1
+        else:
+            month_days[-1] = last_day_of_month
+            month_days[-1 - (last_year_month - first_year_month)] = self._number_of_days_in_month[basin][first_month_burn_index] - first_day_of_month + 1
+            if (last_year_month - first_year_month) > 1:
+                month_days[ - (last_year_month - first_year_month):-1] = torch.from_numpy(self._number_of_days_in_month[basin][first_month_burn_index+1:burn_end_index]).long()
         
-        all_dates = self._dates[basin]["1D"][daily_end_index + 1 - seq_len:daily_end_index + 1]
-        month_days = [] # Number of days in each month
-        for (i, date) in enumerate(all_dates):
-            if i==0 or get_month_year(date).month != get_month_year(all_dates[i-1]).month:
-                month_days.append(1)
-            else:
-                month_days[-1] += 1
-        month_days = torch.tensor(month_days)
-        # Zero pad to the left to match with burn_sequence_length
-        item["month_days"] = torch_pad(month_days, ( self._burn_sequence_length - month_days.shape[0], 0))
-        self.index_calls += 1
+        item["month_days"] = month_days
+        self.index_calls += 1  
         return item # added xburn to the item
-        # collect all tensors and slice them
+            # collect all tensors and slice them
 
 
     # @staticmethod

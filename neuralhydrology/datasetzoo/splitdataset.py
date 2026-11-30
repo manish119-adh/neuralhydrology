@@ -79,6 +79,40 @@ class DatasetView(Dataset):
 
 
 
+
+def make_equal_sized_chunks(size, nchunks):
+    """
+    Make equal sized chunks so that size between the biggest chunk and the smallest is at most 1
+    """
+    assert (size >= nchunks and nchunks > 0)
+    per_chunk_min_size = size//nchunks
+    modulo = size%nchunks
+    sizes = [(per_chunk_min_size + int(i < modulo)) for i in range(nchunks)]
+    assert(sum(sizes) == size)
+    offset = 0
+    chunks = []
+    for siz in sizes:
+        chunks.append((offset, offset + siz))
+        offset += siz
+    return chunks
+
+def make_basin_wise_indices(dataset: BaseDataset, stride=1):
+    basin_wise_indices = {}
+    for i in range(len(dataset)):
+        (basin, _) = dataset.lookup_table[i]
+        if basin not in basin_wise_indices:
+            basin_wise_indices[basin] = []
+        basin_wise_indices[basin].append(i)
+    for basin in basin_wise_indices:
+        # select a subset of samples by stride parameter
+        basin_wise_indices[basin] = basin_wise_indices[basin][::stride]
+    return basin_wise_indices
+    
+
+def make_basin_wise_datasets(dataset, name, stride=1):
+    basin_wise_indices = make_basin_wise_indices(dataset, stride=stride)
+    return {basin:DatasetView({f"{name}_{basin}":dataset}, [(f"{name}_{basin}", ind) for ind in basin_wise_indices[basin]]) for basin in basin_wise_indices}
+    
     
 
 
@@ -89,15 +123,7 @@ def basinwise_kfold_cross_validation(dataset: BaseDataset, name, n_folds=5, rand
     kept in the same order 
     For each basin, split the indices individually
     """ 
-    basin_wise_indices = {}
-    for i in range(len(dataset)):
-        (basin, _) = dataset.lookup_table[i]
-        if basin not in basin_wise_indices:
-            basin_wise_indices[basin] = []
-        basin_wise_indices[basin].append(i)
-    for basin in basin_wise_indices:
-        # select a subset of samples by stride parameter
-        basin_wise_indices[basin] = basin_wise_indices[basin][::stride]
+    basin_wise_indices = make_basin_wise_indices(dataset, stride=stride)
 
     if randomize:
         # permute indices in basin_wise_indices
@@ -121,8 +147,7 @@ def basinwise_kfold_cross_validation(dataset: BaseDataset, name, n_folds=5, rand
     basin_fold_mappings = {}
     for basin in basin_wise_indices:
         #TODO Make folds more equal
-        n_items = round(len(basin_wise_indices[basin])/n_folds)
-        basin_fold_mappings[basin] = [(i, min(i+n_items, len(basin_wise_indices[basin]))) for i in range(0, len(basin_wise_indices[basin]), n_items)]
+        basin_fold_mappings[basin] = make_equal_sized_chunks(len(basin_wise_indices[basin]), n_folds)
     return [make_fold(basin_fold_mappings, name, i) for i in range(n_folds)]
 
     
@@ -131,6 +156,9 @@ if __name__ == "__main__":
     from pathlib import Path
     from neuralhydrology.utils.config import Config
     from neuralhydrology.datasetzoo.camelsusburn import CamelsUSBurn
+
+    test_cases = [(80, 7), (90, 10), (236, 5), (9, 9), (0, 8), (7, 0), (4, 10) ]
+    
     cfg = Config(Path("notebooks/burndata/1_basin.yml"), dev_mode=True)
     # Add additional configuration
     dict_config = cfg.as_dict()

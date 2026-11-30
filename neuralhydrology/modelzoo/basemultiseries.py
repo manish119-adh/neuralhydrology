@@ -18,7 +18,7 @@ class BaseMultiSeries(BaseModel):
     All models will output their hidden dimensions as final layer
     """
 
-    def __init__(self,  cfg: Config, combiner: nn.Module, submodels: nn.ModuleDict):
+    def __init__(self,  cfg: Config, combiner: nn.Module, submodels: nn.ModuleDict, autoregressive_keys = None):
         """
         The model takes config from models and replaces their head with an identity layer (no prediction)
         It them combines them into a downstream combiner model which produces. The inputs are expected
@@ -48,6 +48,8 @@ class BaseMultiSeries(BaseModel):
         super(BaseMultiSeries, self).__init__(cfg=cfg)
         self.submodels = submodels
         self.combiner = combiner
+        self.autoregressive_keys = autoregressive_keys
+
         # 
 
     def forward(self, data: dict[str, torch.Tensor | dict[str, torch.Tensor] | list[str] | np.ndarray  ]):

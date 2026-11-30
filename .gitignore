@@ -21,3 +21,6 @@ configs/*
 data/*
 docs/build/*
 credentials/
+tmp/
+slurm
+debugfiles/*

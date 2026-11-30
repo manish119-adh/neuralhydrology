@@ -516,7 +516,7 @@ class BaseTester(object):
         raise NotImplementedError
 
 
-class RegressionTester(BaseTester):
+class  RegressionTester(BaseTester):
     """Tester class to run inference on a regression model.
 
     Use the `evaluate` method of this class to evaluate a trained model on its train, test, or validation period.
