@@ -29,6 +29,7 @@ import math
 import numpy as np
 import torch
 import torch.nn as nn
+from neuralhydrology.utils.config import Config
 
 
 class LayerNormalization(nn.Module):
@@ -273,6 +274,12 @@ class PositionalEncoding(nn.Module):
     def forward(self, x):
         x = x + (self.pe[:, :x.shape[1], :]).requires_grad_(False)
         return self.dropout(x)
+    
+
+def futuretstwrapper():
+    def wrapper(cfg: Config):
+        return FutureTST()
+    return wrapper
 
 
 class FutureTST(nn.Module):
