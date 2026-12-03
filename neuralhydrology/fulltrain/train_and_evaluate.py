@@ -89,10 +89,8 @@ def nse_histogram(output_dir, bin_boundaries=[-1, 0, 0.25, 0.5, 0.75], epoch=Non
     min_clip = -10**(10)
     eps = 10**(-8)
     bins = {"NSE":np.array([min_clip] + bin_boundaries + [1 + eps])}
-
     fig, ax = plt.subplots(figsize=(8, 5))
     col = "NSE"
-
     if col in bins:
         hist, _ = np.histogram(df[col], bins = bins[col])
         tick_labels = ["$-\\infty$"] + [str(b) for b in bins[col][1:-1] ] + ["1"]
@@ -100,13 +98,11 @@ def nse_histogram(output_dir, bin_boundaries=[-1, 0, 0.25, 0.5, 0.75], epoch=Non
         print(x_labels)
         print(hist)
         ax.bar(x_labels, hist)
-        
         # Formatting
         ax.set_title(f"{col} histogram")
         ax.set_xlabel(f"{col} range")
         ax.set_ylabel("Frequency")
         ax.legend()
-
     return fig
 
 
@@ -145,7 +141,7 @@ def hydrograph_graphs(output_dir, basins=None, frequencies=None, target_vars=Non
 
 
 
-def train_and_evaluate(cfg, trainer_fn=BaseTrainer):
+def train_and_evaluate(cfg, trainer_fn=BaseTrainer, pre_train_hooks = []):
     """
       Do full training and evaluation cycle and 
       return run directory
@@ -153,8 +149,7 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer):
     LOGGER = logging.getLogger(__name__)
     trainer = trainer_fn(cfg)
     trainer.initialize_training()
-    dataset = trainer.loader.dataset
-    
+    dataset = trainer.loader.dataset   
     # access each sample once in the dataset in the main memory so that
     # data loader workers can share the physical cache saving memory
     LOGGER.info(f"Accessing each sample in train dataset")
@@ -165,22 +160,24 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer):
         isnan = torch.isnan(tensor)
         values, counts = torch.unique_consecutive(isnan, return_counts=True)
         return list(zip(values, counts))
-
     for basin in dataset.basins:
         print(f"Basin {basin}")
         for freq in dataset.frequencies:
             print(f"\t{freq}: Date {dataset._dates[basin][freq][0]} - {dataset._dates[basin][freq][-1]}")
-            print("\t", nan_streaks(dataset._y[basin][freq]))
-            
+            print("\t", nan_streaks(dataset._y[basin][freq]))  
     batch_size, collate_fn, num_workers = trainer.loader.batch_size, trainer.loader.collate_fn, trainer.loader.num_workers
     del trainer.loader
     # Replace data loader with a persistent worker data loader
     trainer.loader = DataLoader(dataset, batch_size=batch_size, collate_fn=collate_fn, num_workers=num_workers, persistent_workers=True)
+    # Apply all pre training hooks. It can call for making any modifications to the trainer
+    # before training as the caller demands
+    if pre_train_hooks:
+        for hook in pre_train_hooks:
+            trainer = hook(trainer)
     trainer.train_and_validate()
     train_dir = trainer.cfg.train_dir.parent
     simulated_results_file = train_dir / "evals"/"sim.pkl"
     trajectory_file = train_dir / "trajectory.pkl" 
-    
     simulated_results_file.parent.mkdir(parents=True, exist_ok=True)
     output_logs = []
     fil = next(iter(train_dir.glob("events.*")))
@@ -215,14 +212,10 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer):
                     for time_step in dataset[name].coords['time_step'].values:
                         simulation_maker[basin][freq][variable][series][str(time_step)] = dataset[name].sel(time_step=time_step).to_numpy()
         return simulation_maker
-       
     simulated_results = get_all_simulations(results)
     with open(simulated_results_file, "wb") as fil:
         pickle.dump(simulated_results, fil)
-
     with open(trajectory_file, "wb") as fil:
         pickle.dump(trajectory, fil)
     output_dir = simulated_results_file.parent
-                    
-
     return train_dir

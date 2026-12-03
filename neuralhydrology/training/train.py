@@ -97,7 +97,7 @@ if __name__ == "__main__":
             print("Confirming no burn")
             dict_config["noburn"] = True
         cfg = Config(dict_config, dev_mode=True) # Update config
-        output_dir = train_and_evaluate(cfg)
+        output_dir = train_and_evaluate(cfg, pre_train_hooks=[lambda x:x])
     traj_graph = train_trajectory_graph(output_dir)
     basins = ['01013500','01022500']
     timesteps=[0, -1, -3, -7 -cfg.predict_last_n]
