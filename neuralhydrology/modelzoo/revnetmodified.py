@@ -3,12 +3,17 @@ from  neuralhydrology.modelzoo.basemultiseries import BaseMultiSeries
 from neuralhydrology.modelzoo.casualconv import CasualConv1D
 from neuralhydrology.modelzoo.head import get_head
 import torch.nn as nn
+from torch.nn import LSTM
 from typing import List, Dict
 import torch
 import numpy as np
 from neuralhydrology.utils.decorators import ignoreextraforward
 from neuralhydrology.utils.config import Config
 from neuralhydrology.modelzoo.newarlstm import LongARLSTM
+import torch.nn.functional as F
+
+
+
 
 class ModifiedRevnet(BaseMultiSeries):
 
@@ -19,8 +24,9 @@ class ModifiedRevnet(BaseMultiSeries):
         n_layers = cfg.as_dict().get("daily_layers", 3)
         dropput = cfg.as_dict().get("daily_dropout", 0.0)
         noburn = cfg.as_dict().get("noburn", False)
+        long_forecast = cfg.as_dict().get("long_forecast", False)
         prediction_length = cfg.predict_last_n
-        model1 = ModifiedRevnet.Model1(lstm_input, lstm_hidden, num_layers=n_layers, dropout=dropput, autoregressive_input=autogregresive_input, prediction_length=prediction_length)
+        model1 = ModifiedRevnet.Model1(lstm_input, lstm_hidden, num_layers=n_layers, dropout=dropput, autoregressive_input=autogregresive_input, prediction_length=prediction_length, long_forecast=long_forecast)
         conv1dinput, hidden1, hidden2, kernel1, kernel2 = cfg.as_dict()["burn_input_size"], cfg.as_dict()["burn_hidden_size1"], cfg.as_dict()["burn_hidden_size2"], cfg.as_dict()["burn_kernel_size1"], cfg.as_dict()["burn_kernel_size2"]
         model2 = ModifiedRevnet.Model2(conv1dinput, hidden1, hidden2, kernel1, kernel2, month_emb_dim=month_emb_dim, noburn=noburn )
         model_dictionary = nn.ModuleDict({"lstm": model1, "conv": model2})
@@ -31,10 +37,12 @@ class ModifiedRevnet(BaseMultiSeries):
         super(ModifiedRevnet, self).__init__(cfg, aggregator, model_dictionary)
         self.head = get_head(cfg=cfg, n_in=final_hidden_size, n_out=self.output_size)
 
+    
+
 
     @ignoreextraforward
     class Model1(nn.Module):
-        def __init__(self, input_size, hidden_size, prediction_length, dropout=0.0, num_layers=1, autoregressive_input=False):
+        def __init__(self, input_size, hidden_size, prediction_length, dropout=0.0, num_layers=1, autoregressive_input=False, long_forecast=False):
             """
             It is an LSTM model with daily forcings.
             Autoregressive_index is the index of autoregressive
@@ -42,10 +50,13 @@ class ModifiedRevnet(BaseMultiSeries):
             super(ModifiedRevnet.Model1, self).__init__()
             self.autoregressive = autoregressive_input
             self.pred_len = prediction_length
+            self.long_forecast = long_forecast
             if not self.autoregressive:
                 self.lstm = nn.LSTM(input_size=input_size, num_layers=num_layers, hidden_size=hidden_size, dropout=dropout, batch_first=True)
-            else:
+            elif not self.long_forecast:
                 self.lstm = LongARLSTM(num_layers, input_size, int(autoregressive_input), hidden_size, prediction_length, dropout)
+            else:
+                self.lstm = nn.LSTM(input_size=input_size + int(autoregressive_input), num_layers=num_layers, hidden_size=hidden_size, dropout=dropout, batch_first=True)
             
             
 
@@ -62,7 +73,12 @@ class ModifiedRevnet(BaseMultiSeries):
             if self.autoregressive and x_r_1D is None:
                 raise ValueError("Model requires autoregressive inputs")
             if self.autoregressive:
-                unmasked_h, _ = self.lstm(x_d_1D, x_r_1D) # output makes the hidden step 
+                if not self.long_forecast:
+                    unmasked_h, _ = self.lstm(x_d_1D, x_r_1D) # output makes the hidden step
+                else:
+                    
+                    masked_input = torch.cat([x_d_1D, F.pad(x_r_1D[:, :-self.pred_len, :], (0, 0, 0, self.pred_len))], dim=-1)
+                    unmasked_h, _ = self.lstm(masked_input)
             else:
                 unmasked_h, _ = self.lstm(x_d_1D)
                 # No autoregressive inputs so leave outputs as it is
@@ -141,6 +157,23 @@ class ModifiedRevnet(BaseMultiSeries):
             output = d1 + d2 + s[..., None, :] + self.b
             output = nn.GELU()(output)
             return output
+        
+class ModifiedRevnetV2(ModifiedRevnet):
+    @ignoreextraforward
+    class LSTMWrapper(nn.Module):
+        def __init__(self, input_size, hidden_size, number_of_layers):
+            super(ModifiedRevnetV2.LSTMWrapper, self).__init__()
+            self.lstm = LSTM(input_size, hidden_size, num_layers=number_of_layers, batch_first=True)
+        def forward(self, xburn):
+            res, _ =  self.lstm(xburn)
+            return res
+
+    def __init__(self, cfg):
+        super(ModifiedRevnetV2, self).__init__(cfg)
+        del self.submodels['conv']
+        input_size, hidden1, n_layers = cfg.as_dict()["burn_input_size"], cfg.as_dict()["burn_hidden_size2"], cfg.as_dict()["burn_n_layers"]
+        self.submodels['conv'] = ModifiedRevnetV2.LSTMWrapper(input_size, hidden1, n_layers)
+
    
 
 if __name__ == "__main__":

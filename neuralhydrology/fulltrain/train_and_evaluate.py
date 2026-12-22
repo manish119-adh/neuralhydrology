@@ -15,6 +15,7 @@ import torch
 import pandas as pd
 from neuralhydrology.datasetzoo import get_dataset
 import logging
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error, median_absolute_error, r2_score
 
 def insert_into_list(lst, index, val):
     if index >= len(lst):
@@ -67,48 +68,75 @@ def train_trajectory_graph(output_dir):
     return fig
 
 
-def metrics_file(output_dir, epoch=None):
-    path1 = Path(output_dir) / "test"
-    print(list(Path(output_dir).glob("*")))
+def metrics_file(output_dir, period, epoch=None):
+    path1 = Path(output_dir) / period
     if epoch is not None:
         metricsdir = path1 / f"model_epoch{epoch:03d}"
     else:
-        print(list(path1.glob("model_epoch*")))
         metricsdir = max(path1.glob("model_epoch*"))
-    return metricsdir / "test_metrics.csv"
+    return metricsdir / f"{period}_metrics.csv"
 
 
 
 
-def nse_histogram(output_dir, bin_boundaries=[-1, 0, 0.25, 0.5, 0.75], epoch=None):
+def nse_histogram(output_dir, period, bin_boundaries=[-1, 0, 0.25, 0.5, 0.75], axis=None, epoch=None):
     bin_boundaries = sorted(bin_boundaries)
     if bin_boundaries[-1] >= 1:
         raise ValueError("Invalid bin boundaries")
-    runpath = metrics_file(output_dir, epoch)
+    runpath = metrics_file(output_dir, period, epoch)
     df = pd.read_csv(runpath)
     min_clip = -10**(10)
     eps = 10**(-8)
     bins = {"NSE":np.array([min_clip] + bin_boundaries + [1 + eps])}
-    fig, ax = plt.subplots(figsize=(8, 5))
+    if axis is None:
+        fig, ax = plt.subplots(figsize=(8, 5))
+    else:
+        ax = axis
     col = "NSE"
     if col in bins:
         hist, _ = np.histogram(df[col], bins = bins[col])
         tick_labels = ["$-\\infty$"] + [str(b) for b in bins[col][1:-1] ] + ["1"]
         x_labels = [f"{tick_labels[i]} - {tick_labels[i+1]}" for i in range(len(tick_labels) - 1)]
-        print(x_labels)
-        print(hist)
         ax.bar(x_labels, hist)
         # Formatting
         ax.set_title(f"{col} histogram")
         ax.set_xlabel(f"{col} range")
         ax.set_ylabel("Frequency")
         ax.legend()
-    return fig
+    return ax
+
+def daily_accuracy_metrics(directory, period, freq="1D", target_var="QObs(mm/d)"):
+    simulated_results_file = metrics_file(directory, period).parent.parent / "sim.pkl"
+    with open(simulated_results_file, "rb") as fil:
+        simulated_results = pickle.load(fil)
+    basins = simulated_results.keys()
+    results_dict = {}
+    metrics_calculators = {"rmse":root_mean_squared_error, "mae":mean_absolute_error, "medae":median_absolute_error, "r2":r2_score}
+    for basin in basins:
+        sim = simulated_results[basin][freq][target_var]["sim"]
+        obs = simulated_results[basin][freq][target_var]["obs"]
+        all_days = np.array(sorted([int(kk) for kk in obs.keys()]))
+        n_days = 1 - all_days[0]
+        all_days = n_days + all_days
+        sim_data = {}
+        obs_data = {}
+        for day in all_days:
+            sim_data[day] = sim[str(day - n_days)]
+            obs_data[day] = obs[str(day - n_days)]
+            # Filter out nans
+            nan_mask = np.logical_and(~np.isnan(sim_data[day]), ~np.isnan(obs_data[day]))
+            sim_data[day], obs_data[day] = sim_data[day][nan_mask], obs_data[day][nan_mask]
+        results_dict[basin] = {k: {day: metrics_calculators[k](obs_data[day], sim_data[day]) for day in all_days} for k in metrics_calculators}
+        results_dict[basin]["days"] = all_days
+    return results_dict
+        
 
 
-def hydrograph_graphs(output_dir, basins=None, frequencies=None, target_vars=None, timesteps=None):
+
+
+def hydrograph_graphs(output_dir, period, basins=None, frequencies=None, target_vars=None, timesteps=None):
     graphs = {}
-    simulated_results_file = output_dir / "evals"/"sim.pkl"
+    simulated_results_file = output_dir / period /"sim.pkl"
     with open(simulated_results_file, "rb") as fil:
         simulated_results = pickle.load(fil)
     if not basins:
@@ -137,6 +165,39 @@ def hydrograph_graphs(output_dir, basins=None, frequencies=None, target_vars=Non
                     graphs[basin][freq][var][timestep] = fig
     return graphs
                 
+
+def get_evaluation_results(cfg, period):
+    simulated_results_file = Path(cfg.run_dir) / period / "sim.pkl"
+    simulated_results_file.parent.mkdir(parents=True, exist_ok=True)
+    tester = get_tester(cfg=cfg, run_dir=cfg.run_dir, period=period, init_model=True)
+    results = tester.evaluate(epoch=None, save_results=True, save_all_output=cfg.save_all_output, metrics=cfg.metrics)
+    def get_all_simulations(results: xr.Dataset):
+        simulation_maker = {}
+        for basin in results:            
+            simulation_maker[basin] = {}
+            for freq in results[basin]:               
+                simulation_maker[basin][freq] = {}
+                dataset = results[basin][freq]["xr"]
+                for name in dataset.data_vars:
+                    variable = name[:-4]
+                    if variable not in simulation_maker[basin][freq]:
+                        simulation_maker[basin][freq][variable] = {}
+                    simulation_maker[basin][freq][variable]["date"] = dataset[name].coords['date'].values
+                    if name[-4:] == "_obs":
+                        series = "obs"
+                    elif name[-4:] == "_sim":
+                        series = "sim"
+                    simulation_maker[basin][freq][variable][series] = {}
+                    
+                    for time_step in dataset[name].coords['time_step'].values:
+                        simulation_maker[basin][freq][variable][series][str(time_step)] = dataset[name].sel(time_step=time_step).to_numpy()
+        return simulation_maker
+    simulated_results = get_all_simulations(results)
+    with open(simulated_results_file, "wb") as fil:
+        pickle.dump(simulated_results, fil)
+    return simulated_results
+    
+
                         
 
 
@@ -146,6 +207,7 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer, pre_train_hooks = []):
       Do full training and evaluation cycle and 
       return run directory
     """
+    
     LOGGER = logging.getLogger(__name__)
     trainer = trainer_fn(cfg)
     trainer.initialize_training()
@@ -176,10 +238,7 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer, pre_train_hooks = []):
             trainer = hook(trainer)
     trainer.train_and_validate()
     train_dir = trainer.cfg.train_dir.parent
-    simulated_results_file = train_dir / "evals"/"sim.pkl"
     trajectory_file = train_dir / "trajectory.pkl" 
-    simulated_results_file.parent.mkdir(parents=True, exist_ok=True)
-    output_logs = []
     fil = next(iter(train_dir.glob("events.*")))
     reader = SummaryReader(str(fil))
     trajectory = build_train_valid_steps(reader.scalars)
@@ -189,33 +248,16 @@ def train_and_evaluate(cfg, trainer_fn=BaseTrainer, pre_train_hooks = []):
         #     period="test"
         # )
     state_dict = {k:v.clone() for k,v in trainer.model.state_dict().items()}
-    tester = get_tester(cfg=cfg, run_dir=cfg.run_dir, period="test", init_model=True)
-    results = tester.evaluate(epoch=None, save_results=True, save_all_output=cfg.save_all_output, metrics=cfg.metrics)
-    def get_all_simulations(results: xr.Dataset):
-        simulation_maker = {}
-        for basin in results:            
-            simulation_maker[basin] = {}
-            for freq in results[basin]:               
-                simulation_maker[basin][freq] = {}
-                dataset = results[basin][freq]["xr"]
-                for name in dataset.data_vars:
-                    variable = name[:-4]
-                    if variable not in simulation_maker[basin][freq]:
-                        simulation_maker[basin][freq][variable] = {}
-                    simulation_maker[basin][freq][variable]["date"] = dataset[name].coords['date'].values
-                    if name[-4:] == "_obs":
-                        series = "obs"
-                    elif name[-4:] == "_sim":
-                        series = "sim"
-                    simulation_maker[basin][freq][variable][series] = {}
-                    
-                    for time_step in dataset[name].coords['time_step'].values:
-                        simulation_maker[basin][freq][variable][series][str(time_step)] = dataset[name].sel(time_step=time_step).to_numpy()
-        return simulation_maker
-    simulated_results = get_all_simulations(results)
-    with open(simulated_results_file, "wb") as fil:
-        pickle.dump(simulated_results, fil)
     with open(trajectory_file, "wb") as fil:
         pickle.dump(trajectory, fil)
-    output_dir = simulated_results_file.parent
+    # Get evaluation for alll test train and validation periods
+    test_results = get_evaluation_results(cfg, "test")
+    train_results = get_evaluation_results(cfg, "train")
+    valid_results = get_evaluation_results(cfg, "validation")
     return train_dir
+
+if __name__ == "__main__":
+    results = daily_accuracy_metrics("/bsuhome/manishadhikari/goodfire/practice-neural-hydrology/neuralhydrology/runs/test_run_0912_140242", "test")
+    results = daily_accuracy_metrics("/bsuhome/manishadhikari/goodfire/practice-neural-hydrology/neuralhydrology/runs/test_run_0912_162606", "test")
+
+

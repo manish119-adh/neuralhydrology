@@ -16,7 +16,7 @@ validation_end_date: "30/09/1989"
 test_start_date: "01/10/1989"
 test_end_date: "30/09/1999"
 train_dir: "runs"
-static_attributes:
+static_attributes: # Based on K
   - runoff_ratio
   - soil_depth_statsgo
   - pet_mean
@@ -132,6 +132,7 @@ dynamic_inputs:
   - tmax(C)_daymet
   - tmin(C)_daymet
   - vp(Pa)_daymet
+  
 
 # which columns to use as target
 target_variables:

@@ -24,3 +24,4 @@ credentials/
 tmp/
 slurm
 debugfiles/*
+exploratory/run_configs.json

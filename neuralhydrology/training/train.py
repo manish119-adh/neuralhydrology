@@ -47,6 +47,7 @@ if __name__ == "__main__":
         "burn_kernel_size1":5, 
         "burn_kernel_size2":5,
         "daily_layers":2,
+        "burn_n_layers":2,
         "ar_inputs":False,
         "cross_validation_stride":20, 
         "predict_last_n":50,
@@ -60,7 +61,7 @@ if __name__ == "__main__":
         #"train_burn_start_dates":{"01013500":"1986-12"},
         # "train_burn_end_dates":{"01013500":"2010-01"},
         "month_emb_dim":4,
-        "model":"revnet",
+        "model":"revnetv2",
         "dataset":"camels_us_burn",
         "hyperopt_checkpoints":"notebooks/burndata/runs/checkpoints.pkl"
         
@@ -85,7 +86,8 @@ if __name__ == "__main__":
         else:
             basin_list = all_basins_list
             validate_basins_num = validation_basin_full
-
+        # add swe to predictors
+        dict_config["dynamic_inputs"] = dict_config["dynamic_inputs"] + ["swe(mm)_daymet", "SWE(mm)_maurer", "SWE(mm)_nldas"]
         dict_config["train_basin_file"] = basin_list
         dict_config["test_basin_file"] = basin_list
         dict_config["validation_basin_file"] = basin_list
@@ -93,6 +95,8 @@ if __name__ == "__main__":
         if option_dict.get("ar", False):
             print("Confirming AR Inputs")
             dict_config["ar_inputs"] = True
+            if option_dict.get("longforecast", False):
+                dict_config["long_forecast"] = True
         if option_dict.get("noburn", False):
             print("Confirming no burn")
             dict_config["noburn"] = True
@@ -105,7 +109,7 @@ if __name__ == "__main__":
     vars = ['Q m(m)']
     # hydrographs = hydrograph_graphs(output_dir, timesteps=timesteps)
     # hydrographs = hydrograph_graphs(output_dir, basins=basins, frequencies=freqs, target_vars=vars, timesteps=timesteps)
-    nse_hist = nse_histogram(output_dir)
+    nse_hist = nse_histogram(output_dir, "test")
     # nse_hist = nse_histogram(output_dir, bin_boundaries=[-1, 0.7,  0], epoch=50)
     nse_hist.savefig(output_dir / "test" / "hist.png")
     gh = 9
